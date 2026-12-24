@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# Triage one advisory against a repository.
+#
+# Usage: triage [--model MODEL_ID] [--repo URL [--ref REF]] ADVISORY-ID
+#
+# ADVISORY-ID is a CVE id or another database's id for the vulnerability:
+# GHSA-xxxx-xxxx-xxxx, GO-YYYY-NNNN, SNYK-..., PRISMA-YYYY-NNNN.
+#
+# Without --repo it triages the repository in the current directory, which
+# is how VEX-Bench runs it (the task's source is copied into /work). With
+# --repo it first downloads that repository (an https URL) at REF, a branch,
+# tag or commit, or at the default branch's head when REF is not given, and
+# triages that. The download happens wherever this script runs, so in the
+# container the repository's code never reaches the host. Like VEX-Bench's
+# checkouts, the download keeps no git history.
+#
+# Claude Code investigates and judges, following the vex-triage skill; this
+# script only starts it with the skill and the id. The flags are the ones
+# VEX-Bench's Claude Code baseline uses.
+#
+# stdout is Claude Code's stream-json event log; its final "result" event
+# holds the answer, a JSON object {"category", "reasoning"}. Everything else
+# (which commit was downloaded) goes to stderr. The model comes from
+# --model, else ANTHROPIC_MODEL; provider credentials come from the
+# environment (see env.example).
+
+set -euo pipefail
+
+here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+model="${ANTHROPIC_MODEL:-}"
+repo=""
+ref=""
+usage="usage: $0 [--model MODEL_ID] [--repo URL [--ref REF]] ADVISORY-ID"
+
+while [ "$#" -gt 1 ]; do
+    case "$1" in
+        --model) model="${2:?--model needs a model id}"; shift 2 ;;
+        --repo) repo="${2:?--repo needs a URL}"; shift 2 ;;
+        --ref) ref="${2:?--ref needs a branch, tag or commit}"; shift 2 ;;
+        *) echo "$usage" >&2; exit 2 ;;
+    esac
+done
+if [ "$#" -ne 1 ]; then
+    echo "$usage" >&2
+    exit 2
+fi
+advisory="$1"
+id_shapes='^(CVE-[0-9]{4}-[0-9]{4,}|GHSA(-[23456789cfghjmpqrvwx]{4}){3}|GO-[0-9]{4}-[0-9]{4,}|SNYK-[A-Z0-9]+-[A-Z0-9._-]+-[0-9]+|PRISMA-[0-9]{4}-[0-9]+)$'
+if ! [[ "$advisory" =~ $id_shapes ]]; then
+    echo "not a CVE, GHSA, GO, SNYK or PRISMA id: $advisory" >&2
+    exit 2
+fi
+
+if [ -n "$repo" ]; then
+    # https only: no ssh keys, no local paths, no other transports.
+    if ! [[ "$repo" =~ ^https://[A-Za-z0-9.-]+/[A-Za-z0-9._~/-]+$ ]]; then
+        echo "--repo must be an https URL: $repo" >&2
+        exit 2
+    fi
+    if [ -n "$ref" ] && ! [[ "$ref" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+        echo "--ref must be a branch, tag or commit: $ref" >&2
+        exit 2
+    fi
+    src="$(mktemp -d /tmp/repo.XXXXXX)"
+    git -C "$src" init -q
+    git -C "$src" remote add origin "$repo"
+    if ! git -C "$src" fetch -q --depth 1 origin "${ref:-HEAD}" >&2; then
+        echo "could not download $repo at ${ref:-its default branch}" >&2
+        exit 1
+    fi
+    git -C "$src" checkout -q --detach FETCH_HEAD
+    echo "triaging $repo at $(git -C "$src" rev-parse HEAD)" >&2
+    rm -rf "$src/.git"
+    cd "$src"
+elif [ -n "$ref" ]; then
+    echo "--ref needs --repo" >&2
+    exit 2
+fi
+
+# The instructions are the vex-triage skill (skills/vex-triage/SKILL.md),
+# which Claude Code must find among its skills: the image installs it under
+# ~/.claude/skills. Invoking it by name fills the id in as its $ARGUMENTS.
+exec claude -p --output-format stream-json --verbose \
+    ${model:+--model "$model"} \
+    --dangerously-skip-permissions \
+    "/vex-triage $advisory"

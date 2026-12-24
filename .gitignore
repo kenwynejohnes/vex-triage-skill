@@ -1,0 +1,21 @@
+# Credentials: the Bedrock settings copied from env.example
+env
+.env
+.env.*
+*.env
+
+# Claude Code's personal, machine-local files
+/CLAUDE.md
+CLAUDE.local.md
+.claude/settings.local.json
+
+# Editors and OS
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+
+# Triage output saved inside the repository by mistake
+triage-runs*/
+*.jsonl
